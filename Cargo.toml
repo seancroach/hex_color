@@ -1,11 +1,12 @@
 [package]
 name = "hex_color"
-version = "3.0.1" # update html_root_url in src/lib.rs and README.md
+version = "4.0.0" # update html_root_url in src/lib.rs and README.md
 
 authors = ["Sean C. Roach <me@seancroach.dev>"]
 categories = ["data-structures", "graphics", "multimedia::images", "no-std"]
 description = "A simple, lightweight library for working with RGB(A) hexadecimal colors."
-edition = "2021"
+edition = "2024"
+rust-version = "1.85"
 keywords = ["color", "hex", "rgb", "rgba"]
 license = "MIT OR Apache-2.0"
 readme = "README.md"
@@ -15,17 +16,24 @@ repository = "https://github.com/seancroach/hex_color"
 default = ["std"]
 
 rand = ["dep:rand"]
-serde = ["dep:serde", "dep:arrayvec"]
-std = ["rand?/std", "rand?/std_rng"]
+serde = ["dep:serde"]
+sqlx = ["dep:sqlx", "std"]
+std = ["rand?/thread_rng"]
 
 [dependencies]
-arrayvec = { version = "0.7", optional = true, default-features = false }
-rand = { version = "0.8", optional = true, default-features = false }
+rand = { version = "0.10", optional = true, default-features = false }
 serde = { version = "1.0", optional = true, default-features = false }
+sqlx = { version = "0.9", optional = true, default-features = false }
+thiserror = { version = "2.0", default-features = false }
 
 [dev-dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(doc_cfg)"] }
 
 [package.metadata.docs.rs]
 all-features = true
