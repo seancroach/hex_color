@@ -6,35 +6,34 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-      - uses: actions-rs/cargo@v1
-        with:
-          command: test
-          args: --all-features
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      # Only the unit tests: the examples in the documentation need every feature.
+      - run: cargo +stable test --lib
+      - run: cargo +stable test --all-features
+  no-std:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # A target without `std`, so nothing can pull it in unnoticed.
+      - run: rustup toolchain install stable --profile minimal --target thumbv7em-none-eabihf
+      - run: cargo +stable check --target thumbv7em-none-eabihf --no-default-features --features rand,serde
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.85 --profile minimal
+      # `sqlx` needs a newer compiler than the rest of the crate.
+      - run: cargo +1.85 check --features rand,serde
   clippy:
     runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request'
     steps:
-      - uses: actions/checkout@v3
-      - uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-      - uses: actions-rs/cargo@v1
-        with:
-          command: clippy
-          args: --all-features --tests
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --all-features --all-targets
   docs:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - uses: actions-rs/toolchain@v1
-        with:
-          toolchain: nightly
-      - uses: actions-rs/cargo@v1
-        with:
-          toolchain: nightly
-          command: rustdoc
-          args: --all-features -- --cfg doc_cfg
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly rustdoc --all-features -- --cfg doc_cfg

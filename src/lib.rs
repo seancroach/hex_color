@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! hex_color = "3"
+//! hex_color = "4"
 //! ```
 //!
 //! [crates]: https://crates.io/crates/hex_color
@@ -162,37 +162,76 @@
 //! # }
 //! ```
 //!
+//! ## With [`sqlx`](::sqlx)
+//!
+//! Use a `HexColor` directly in queries. It's stored as a 32-bit integer (`int4`
+//! in PostgreSQL), packed as `0xRRGGBBAA`, so every stored value is a color.
+//! Databases without unsigned integers show it as negative if the red component is
+//! `0x80` or more. Any database whose driver supports `i32` will do:
+//!
+//! ```
+//! use hex_color::HexColor;
+//! use sqlx::{Connection, SqliteConnection};
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> sqlx::Result<()> {
+//! let mut conn = SqliteConnection::connect("sqlite::memory:").await?;
+//! let color: HexColor = sqlx::query_scalar("SELECT $1")
+//!     .bind(HexColor::CYAN)
+//!     .fetch_one(&mut conn)
+//!     .await?;
+//! assert_eq!(color, HexColor::CYAN);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! To read or convert colors in PostgreSQL itself:
+//!
+//! ```sql
+//! -- int4 to #RRGGBBAA
+//! SELECT '#' || upper(lpad(to_hex(color), 8, '0'));
+//! -- #RRGGBB or #RRGGBBAA to int4
+//! SELECT ('x' || rpad(substr(color, 2), 8, 'F'))::bit(32)::int4;
+//! ```
+//!
 //! # Features
 //!
-//! * `rand` enables out-of-the-box compatability with the [`rand`](::rand)
+//! * `rand` enables out-of-the-box compatibility with the [`rand`](::rand)
 //!   crate.
 //! * `serde` enables serialization and deserialization with the
 //!   [`serde`](::serde) crate.
-//! * `std` enables [`std::error::Error`] on [`ParseHexColorError`]. Otherwise,
-//!   it's needed with `rand` for [`HexColor::random_rgb`],
+//! * `sqlx` enables storing colors in 32-bit integer columns with the
+//!   [`sqlx`](::sqlx) crate. It implies `std`.
+//! * `std` is needed with `rand` for [`HexColor::random_rgb`],
 //!   [`HexColor::random_rgba`], and, of course,
-//!   [`rand::random`](::rand::random).
+//!   [`rand::random`](::rand::random). Everything else, including
+//!   [`Error`](core::error::Error) on [`ParseHexColorError`], works without it.
 //!
 //! *Note*: Only the `std` feature is enabled by default.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 // hex_color types in rustdoc of other crates get linked to here
-#![doc(html_root_url = "https://docs.rs/hex_color/3.0.0")]
+#![doc(html_root_url = "https://docs.rs/hex_color/4.0.0")]
 #![cfg_attr(doc_cfg, feature(doc_cfg))]
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(clippy::pedantic)]
 // This is a necessary evil for "r", "g", "b", "a", and more:
 #![allow(clippy::many_single_char_names, clippy::similar_names)]
 
+mod error;
 #[cfg(feature = "rand")]
 mod rand;
 #[cfg(feature = "serde")]
 mod serde;
+#[cfg(feature = "sqlx")]
+mod sqlx;
 
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Sub, SubAssign};
-use core::str::{Bytes, FromStr};
+use core::str::FromStr;
 
+pub use self::error::ParseHexColorError;
 #[cfg(feature = "serde")]
 #[doc(inline)]
 pub use self::serde::{rgb, rgba, u24, u32};
@@ -223,7 +262,7 @@ impl HexColor {
     pub const CYAN: HexColor = HexColor::rgb(0, 255, 255);
     /// Solid gray; American spelling of grey. RGBA is `(128, 128, 128, 255)`.
     pub const GRAY: HexColor = HexColor::achromatic(128);
-    /// Solid green. RGBA is `(0, 0, 255, 255)`.
+    /// Solid green. RGBA is `(0, 255, 0, 255)`.
     pub const GREEN: HexColor = HexColor::rgb(0, 255, 0);
     /// Solid grey; British spelling of gray. RGBA is `(128, 128, 128, 255)`.
     pub const GREY: HexColor = HexColor::achromatic(128);
@@ -352,93 +391,27 @@ impl HexColor {
     // Parsing
     ////////////////////////////////////////////////////////////////////////////
 
-    #[must_use]
-    unsafe fn parse_shorthand(bytes: &mut Bytes, has_alpha: bool) -> Option<HexColor> {
-        unsafe fn parse_single_hex_value(bytes: &mut Bytes) -> Option<u8> {
-            match bytes.next().unwrap_unchecked() {
-                b'0' => Some(0x00),
-                b'1' => Some(0x11),
-                b'2' => Some(0x22),
-                b'3' => Some(0x33),
-                b'4' => Some(0x44),
-                b'5' => Some(0x55),
-                b'6' => Some(0x66),
-                b'7' => Some(0x77),
-                b'8' => Some(0x88),
-                b'9' => Some(0x99),
-                b'a' | b'A' => Some(0xAA),
-                b'b' | b'B' => Some(0xBB),
-                b'c' | b'C' => Some(0xCC),
-                b'd' | b'D' => Some(0xDD),
-                b'e' | b'E' => Some(0xEE),
-                b'f' | b'F' => Some(0xFF),
-                _ => None,
+    const fn parse_internals(s: &str, mode: ParseMode) -> Result<HexColor, ParseHexColorError> {
+        use ParseMode::{Any, Rgb, Rgba};
+
+        const OPAQUE: Option<u8> = Some(u8::MAX);
+
+        let components = match (s.as_bytes(), mode) {
+            ([], _) => return Err(ParseHexColorError::Empty),
+            (&[b'#', r, g, b], Any | Rgb) => (hex(r, r), hex(g, g), hex(b, b), OPAQUE),
+            (&[b'#', r, g, b, a], Any | Rgba) => (hex(r, r), hex(g, g), hex(b, b), hex(a, a)),
+            (&[b'#', r1, r0, g1, g0, b1, b0], Any | Rgb) => {
+                (hex(r1, r0), hex(g1, g0), hex(b1, b0), OPAQUE)
             }
-        }
-
-        let r = parse_single_hex_value(bytes)?;
-        let g = parse_single_hex_value(bytes)?;
-        let b = parse_single_hex_value(bytes)?;
-        let a = if has_alpha {
-            parse_single_hex_value(bytes)?
-        } else {
-            u8::MAX
-        };
-        Some(HexColor::rgba(r, g, b, a))
-    }
-
-    #[must_use]
-    unsafe fn parse_full(bytes: &mut Bytes, has_alpha: bool) -> Option<HexColor> {
-        const HEX_RADIX: u32 = 16;
-
-        unsafe fn parse_double_hex_value(bytes: &mut Bytes) -> Option<u8> {
-            let buf = [
-                bytes.next().unwrap_unchecked(),
-                bytes.next().unwrap_unchecked(),
-            ];
-            let s = core::str::from_utf8_unchecked(&buf);
-            u8::from_str_radix(s, HEX_RADIX).ok()
-        }
-
-        let r = parse_double_hex_value(bytes)?;
-        let g = parse_double_hex_value(bytes)?;
-        let b = parse_double_hex_value(bytes)?;
-        let a = if has_alpha {
-            parse_double_hex_value(bytes)?
-        } else {
-            u8::MAX
-        };
-        Some(HexColor::rgba(r, g, b, a))
-    }
-
-    fn parse_internals(s: &str, mode: ParseMode) -> Result<HexColor, ParseHexColorError> {
-        macro_rules! err {
-            ($variant:ident) => {{
-                return Err(ParseHexColorError::$variant);
-            }};
-        }
-
-        let mut bytes = s.bytes();
-        match bytes.next() {
-            Some(b'#') => {}
-            Some(_) => err!(InvalidFormat),
-            None => err!(Empty),
-        }
-        let has_alpha = matches!(s.len(), 5 | 9);
-        let opt = match (s.len(), mode) {
-            (4, ParseMode::Rgb | ParseMode::Any) | (5, ParseMode::Rgba | ParseMode::Any) => {
-                // SAFETY: `bytes` will have either `3` or `4` bytes left and
-                // `has_alpha` is synchronized.
-                unsafe { HexColor::parse_shorthand(&mut bytes, has_alpha) }
+            (&[b'#', r1, r0, g1, g0, b1, b0, a1, a0], Any | Rgba) => {
+                (hex(r1, r0), hex(g1, g0), hex(b1, b0), hex(a1, a0))
             }
-            (7, ParseMode::Rgb | ParseMode::Any) | (9, ParseMode::Rgba | ParseMode::Any) => {
-                // SAFETY: `bytes` will have either `6` or `8` bytes left and
-                // `has_alpha` is synchronized.
-                unsafe { HexColor::parse_full(&mut bytes, has_alpha) }
-            }
-            _ => err!(InvalidFormat),
+            _ => return Err(ParseHexColorError::InvalidFormat),
         };
-        opt.ok_or(ParseHexColorError::InvalidDigit)
+        match components {
+            (Some(r), Some(g), Some(b), Some(a)) => Ok(HexColor::rgba(r, g, b, a)),
+            _ => Err(ParseHexColorError::InvalidDigit),
+        }
     }
 
     /// Parses an RGB(A) hex code.
@@ -490,8 +463,20 @@ impl HexColor {
     /// # Ok(())
     /// # }
     /// ```
+    ///
+    /// In a `const`, a malformed color is a compile error:
+    ///
+    /// ```
+    /// use hex_color::HexColor;
+    ///
+    /// const TEAL: HexColor = match HexColor::parse("#008080") {
+    ///     Ok(color) => color,
+    ///     Err(_) => panic!("not a hex color"),
+    /// };
+    /// assert_eq!(TEAL, HexColor::rgb(0x00, 0x80, 0x80));
+    /// ```
     #[inline]
-    pub fn parse(s: &str) -> Result<HexColor, ParseHexColorError> {
+    pub const fn parse(s: &str) -> Result<HexColor, ParseHexColorError> {
         HexColor::parse_internals(s, ParseMode::Any)
     }
 
@@ -540,7 +525,7 @@ impl HexColor {
     /// # }
     /// ```
     #[inline]
-    pub fn parse_rgb(s: &str) -> Result<HexColor, ParseHexColorError> {
+    pub const fn parse_rgb(s: &str) -> Result<HexColor, ParseHexColorError> {
         HexColor::parse_internals(s, ParseMode::Rgb)
     }
 
@@ -590,7 +575,7 @@ impl HexColor {
     /// # }
     /// ```
     #[inline]
-    pub fn parse_rgba(s: &str) -> Result<HexColor, ParseHexColorError> {
+    pub const fn parse_rgba(s: &str) -> Result<HexColor, ParseHexColorError> {
         HexColor::parse_internals(s, ParseMode::Rgba)
     }
 
@@ -892,6 +877,31 @@ impl HexColor {
     ////////////////////////////////////////////////////////////////////////////
 
     /// Returns an object that implements [`fmt::Display`] for `HexColor`. By
+    /// default, the alpha channel is visible only if the color isn't opaque and
+    /// the letters are uppercase, so the result always parses back to the same
+    /// color.
+    ///
+    /// Displaying the `HexColor` itself is the same as displaying this.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hex_color::{Case, HexColor};
+    ///
+    /// let red = HexColor::RED;
+    /// assert_eq!(red.display().to_string(), "#FF0000");
+    /// assert_eq!(red.with_a(128).display().to_string(), "#FF000080");
+    ///
+    /// assert_eq!(red.to_string(), "#FF0000");
+    /// assert_eq!(red.display().with_case(Case::Lower).to_string(), "#ff0000");
+    /// ```
+    #[must_use]
+    #[inline]
+    pub const fn display(self) -> Display {
+        Display::new(self).with_alpha(Alpha::Auto)
+    }
+
+    /// Returns an object that implements [`fmt::Display`] for `HexColor`. By
     /// default, the alpha channel is hidden and the letters are uppercase.
     ///
     /// # Examples
@@ -943,7 +953,8 @@ impl HexColor {
     ///
     /// # Panics
     ///
-    /// Panics if any overflow occurs.
+    /// Panics if overflow occurs and overflow checks are enabled, as they are
+    /// by default in debug builds. Otherwise, the result wraps.
     ///
     /// # Examples
     ///
@@ -1083,7 +1094,8 @@ impl HexColor {
     ///
     /// # Panics
     ///
-    /// Panics if any overflow occurs.
+    /// Panics if overflow occurs and overflow checks are enabled, as they are
+    /// by default in debug builds. Otherwise, the result wraps.
     ///
     /// # Examples
     ///
@@ -1107,7 +1119,8 @@ impl HexColor {
     ///
     /// # Panics
     ///
-    /// Panics if overflow occurs.
+    /// Panics if overflow occurs and overflow checks are enabled, as they are
+    /// by default in debug builds. Otherwise, the result wraps.
     ///
     /// # Examples
     ///
@@ -1243,7 +1256,8 @@ impl HexColor {
     ///
     /// # Panics
     ///
-    /// Panics if any overflow occurs.
+    /// Panics if overflow occurs and overflow checks are enabled, as they are
+    /// by default in debug builds. Otherwise, the result wraps.
     ///
     /// # Examples
     ///
@@ -1443,7 +1457,7 @@ impl HexColor {
 
     /// Scales the `r`, `g`, and `b` components of the [`HexColor`] by `f`.
     ///
-    /// The alpha component is ignore entirely, but is preserved in the
+    /// The alpha component is ignored entirely, but is preserved in the
     /// resulting color.
     ///
     /// # Examples
@@ -1464,11 +1478,18 @@ impl HexColor {
     #[track_caller]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn scale(self, f: f32) -> Self {
+        // `f32::round` isn't available without `std`.
+        let scale = |component: u8| {
+            let scaled = (f32::from(component) * f).min(255.0);
+            let whole = scaled as u8;
+            if scaled - f32::from(whole) >= 0.5 {
+                whole + 1
+            } else {
+                whole
+            }
+        };
         let (r, g, b, a) = self.split_rgba();
-        let r = (f32::from(r) * f).min(255.0).round() as u8;
-        let g = (f32::from(g) * f).min(255.0).round() as u8;
-        let b = (f32::from(b) * f).min(255.0).round() as u8;
-        HexColor::rgba(r, g, b, a)
+        HexColor::rgba(scale(r), scale(g), scale(b), a)
     }
 
     /// Linearly inverts the [`HexColor`].
@@ -1741,11 +1762,39 @@ impl FromStr for HexColor {
     }
 }
 
+impl TryFrom<&str> for HexColor {
+    type Error = ParseHexColorError;
+
+    /// Semantically identical to [`HexColor::parse`]. For more information,
+    /// refer to that function's documentation.
+    #[inline]
+    fn try_from(s: &str) -> Result<Self, Self::Error> {
+        HexColor::parse(s)
+    }
+}
+
 #[derive(Debug, Copy, Clone)]
 enum ParseMode {
     Any,
     Rgb,
     Rgba,
+}
+
+/// The byte written as the hexadecimal digits `high` and `low`.
+const fn hex(high: u8, low: u8) -> Option<u8> {
+    match (hex_digit(high), hex_digit(low)) {
+        (Some(high), Some(low)) => Some(high << 4 | low),
+        _ => None,
+    }
+}
+
+const fn hex_digit(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1847,22 +1896,37 @@ impl Display {
 
 impl fmt::Display for Display {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (r, g, b) = self.color.split_rgb();
+        f.pad(self.write_to(&mut [0; 9]))
+    }
+}
 
-        match self.case {
-            Case::Lower => write!(f, "#{r:02x}{g:02x}{b:02x}")?,
-            Case::Upper => write!(f, "#{r:02X}{g:02X}{b:02X}")?,
+impl Display {
+    /// Writes the color into `buf`, returning the part that was written.
+    fn write_to(self, buf: &mut [u8; 9]) -> &str {
+        let digits = match self.case {
+            Case::Lower => b"0123456789abcdef",
+            Case::Upper => b"0123456789ABCDEF",
+        };
+        buf[0] = b'#';
+        for (pair, byte) in buf[1..].chunks_exact_mut(2).zip(self.color.to_be_bytes()) {
+            pair[0] = digits[usize::from(byte >> 4)];
+            pair[1] = digits[usize::from(byte & 0xF)];
         }
+        let has_alpha = match self.alpha {
+            Alpha::Hidden => false,
+            Alpha::Visible => true,
+            Alpha::Auto => self.color.a != u8::MAX,
+        };
+        let len = if has_alpha { 9 } else { 7 };
+        core::str::from_utf8(&buf[..len]).expect("`#` and hexadecimal digits are ASCII")
+    }
+}
 
-        if self.alpha == Alpha::Visible {
-            let a = self.color.a;
-            match self.case {
-                Case::Lower => write!(f, "{a:02x}")?,
-                Case::Upper => write!(f, "{a:02X}")?,
-            }
-        }
-
-        Ok(())
+impl fmt::Display for HexColor {
+    /// Semantically identical to displaying [`HexColor::display`].
+    #[inline]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.display(), f)
     }
 }
 
@@ -1875,6 +1939,9 @@ pub enum Alpha {
     Hidden,
     /// When displaying hexadecimal colors, display the alpha channel.
     Visible,
+    /// When displaying hexadecimal colors, display the alpha channel only if
+    /// the color isn't opaque.
+    Auto,
 }
 
 /// The case of the letters to use when displaying a hexadecimal color.
@@ -1887,41 +1954,5 @@ pub enum Case {
     Upper,
 }
 
-////////////////////////////////////////////////////////////////////////////////
-// Errors
-////////////////////////////////////////////////////////////////////////////////
-
-/// An error which can be returned when parsing a hex color.
-///
-/// # Potential causes
-///
-/// Among other causes, `ParseHexColorError` can be thrown because of leading
-/// or trailing whitespace in the string e.g., when it is obtained from user
-/// input. Using the [`str::trim()`] method ensures that no whitespace remains
-/// before parsing.
-#[derive(Copy, Clone, Debug, Ord, PartialOrd, Eq, PartialEq, Hash)]
-#[non_exhaustive]
-pub enum ParseHexColorError {
-    /// The input was empty.
-    Empty,
-    /// The string is of a malformed length or does not start with `#`.
-    InvalidFormat,
-    /// The format was presumably correct, but one of the digits wasn't
-    /// hexadecimal.
-    InvalidDigit,
-}
-
-impl fmt::Display for ParseHexColorError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let data = match self {
-            ParseHexColorError::Empty => "cannot parse hex color from empty string",
-            ParseHexColorError::InvalidFormat => "invalid hexadecimal color format",
-            ParseHexColorError::InvalidDigit => "invalid hexadecimal digit",
-        };
-        f.write_str(data)
-    }
-}
-
-#[cfg(feature = "std")]
-#[cfg_attr(doc_cfg, doc(cfg(feature = "std")))]
-impl std::error::Error for ParseHexColorError {}
+#[cfg(test)]
+mod tests;

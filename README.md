@@ -22,7 +22,7 @@ to your dependencies in your project's `Cargo.toml`:
 
 ```toml
 [dependencies]
-hex_color = "3"
+hex_color = "4"
 ```
 
 [crates]: https://crates.io/crates/hex_color
@@ -177,15 +177,47 @@ assert_eq!(
 );
 ```
 
+### With [`sqlx`]
+
+Use a `HexColor` directly in queries. It's stored as a 32-bit integer (`int4`
+in PostgreSQL), packed as `0xRRGGBBAA`, so every stored value is a color.
+Databases without unsigned integers show it as negative if the red component is
+`0x80` or more. Any database whose driver supports `i32` will do:
+
+[`sqlx`]: https://docs.rs/sqlx
+
+```rust
+use hex_color::HexColor;
+use sqlx::{Connection, SqliteConnection};
+
+let mut conn = SqliteConnection::connect("sqlite::memory:").await?;
+let color: HexColor = sqlx::query_scalar("SELECT $1")
+    .bind(HexColor::CYAN)
+    .fetch_one(&mut conn)
+    .await?;
+assert_eq!(color, HexColor::CYAN);
+```
+
+To read or convert colors in PostgreSQL itself:
+
+```sql
+-- int4 to #RRGGBBAA
+SELECT '#' || upper(lpad(to_hex(color), 8, '0'));
+-- #RRGGBB or #RRGGBBAA to int4
+SELECT ('x' || rpad(substr(color, 2), 8, 'F'))::bit(32)::int4;
+```
+
 ## Features
 
-* `rand` enables out-of-the-box compatability with the [`rand`]
+* `rand` enables out-of-the-box compatibility with the [`rand`]
   crate.
 * `serde` enables serialization and deserialization with the
   [`serde`] crate.
-* `std` enables `std::error::Error` on `ParseHexColorError`. Otherwise,
-  it's needed with `rand` for `HexColor::random_rgb`, `HexColor::random_rgba`,
-  and, of course, `rand::random`.
+* `sqlx` enables storing colors in 32-bit integer columns with the [`sqlx`]
+  crate. It implies `std`.
+* `std` is needed with `rand` for `HexColor::random_rgb`,
+  `HexColor::random_rgba`, and, of course, `rand::random`. Everything else,
+  including `Error` on `ParseHexColorError`, works without it.
 
 *Note*: Only the `std` feature is enabled by default.
 

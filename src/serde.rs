@@ -6,27 +6,12 @@
     clippy::missing_errors_doc
 )]
 
-use core::fmt::{self, Write};
+use core::fmt;
 
-use arrayvec::ArrayString;
 use serde::de::{Error, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{HexColor, ParseMode};
-
-impl HexColor {
-    fn to_rgb_string(self) -> ArrayString<7> {
-        let mut string = ArrayString::new();
-        unsafe { write!(string, "{}", self.display_rgb()).unwrap_unchecked() };
-        string
-    }
-
-    fn to_rgba_string(self) -> ArrayString<9> {
-        let mut string = ArrayString::new();
-        unsafe { write!(string, "{}", self.display_rgba()).unwrap_unchecked() };
-        string
-    }
-}
 
 struct HexColorStringVisitor {
     mode: ParseMode,
@@ -38,7 +23,7 @@ impl HexColorStringVisitor {
     }
 }
 
-impl<'de> Visitor<'de> for HexColorStringVisitor {
+impl Visitor<'_> for HexColorStringVisitor {
     type Value = HexColor;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -74,7 +59,7 @@ impl HexColorNumberVisitor {
     }
 }
 
-impl<'de> Visitor<'de> for HexColorNumberVisitor {
+impl Visitor<'_> for HexColorNumberVisitor {
     type Value = HexColor;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -248,7 +233,7 @@ pub mod rgb {
         where
             S: Serializer,
     {
-        s.serialize_str(&color.to_rgb_string())
+        s.serialize_str(color.display_rgb().write_to(&mut [0; 9]))
     }
 }
 
@@ -388,7 +373,7 @@ pub mod rgba {
         where
             S: Serializer,
     {
-        s.serialize_str(&color.to_rgba_string())
+        s.serialize_str(color.display_rgba().write_to(&mut [0; 9]))
     }
 }
 
@@ -786,10 +771,6 @@ impl Serialize for HexColor {
         where
             S: Serializer,
     {
-        if self.a == u8::MAX {
-            serializer.serialize_str(&self.to_rgb_string())
-        } else {
-            serializer.serialize_str(&self.to_rgba_string())
-        }
+        serializer.serialize_str(self.display().write_to(&mut [0; 9]))
     }
 }
